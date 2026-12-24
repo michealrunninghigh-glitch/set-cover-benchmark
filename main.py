@@ -31,6 +31,15 @@ Method
   is at most 1, an eligible-subset variant additionally
   forward-checks that every uncovered element still lies in some
   subset that could be chosen.
+
+Implementation notes: the search closures bind the element table,
+neighbourhoods, maximum subset size and memo dict as default
+arguments, so the per-node hot path does no closure or attribute
+lookups; the capacity-slack threshold is computed directly from
+the uncovered count.  Preprocessing sorts with the C-level
+int.bit_count key and caches kept subset sizes during the
+dominance filter instead of recomputing them in the inner loop.
+None of this changes the search tree, only repeated work.
 """
 
 import os
@@ -122,19 +131,27 @@ def solve_instance(u, masks):
         return 1 + solve_instance(new_u, rest)
 
     # Drop subsets contained in a larger one (largest first).
-    uniq = sorted(masks, key=lambda m: -m.bit_count())
+    # int.bit_count as the sort key keeps the key calls in C, and
+    # the kept sizes are cached alongside ms so the inner loop
+    # never recomputes a size it already knows.  Kept sizes are
+    # non-increasing, so the first kept subset no larger than m
+    # ends the scan: m cannot be strictly contained in it or in
+    # anything after it (duplicates were removed above).
+    uniq = sorted(masks, key=int.bit_count, reverse=True)
     ms = []
+    kept_sizes = []
     for m in uniq:
         size = m.bit_count()
         dominated = False
-        for kept in ms:
-            if kept.bit_count() == size:
+        for kept, kept_size in zip(ms, kept_sizes):
+            if kept_size == size:
                 break
             if m & ~kept == 0:
                 dominated = True
                 break
         if not dominated:
             ms.append(m)
+            kept_sizes.append(size)
 
     # Relabel elements by increasing degree.
     deg = [0] * u
@@ -144,7 +161,7 @@ def solve_instance(u, masks):
             b = mm & -mm
             deg[b.bit_length() - 1] += 1
             mm ^= b
-    order = sorted(range(u), key=lambda e: deg[e])
+    order = sorted(range(u), key=deg.__getitem__)
     pos = [0] * u
     for new, old in enumerate(order):
         pos[old] = new
@@ -159,7 +176,7 @@ def solve_instance(u, masks):
         relabelled.append(nm)
     ms = relabelled
 
-    sizes = sorted((m.bit_count() for m in ms), reverse=True)
+    sizes = sorted(map(int.bit_count, ms), reverse=True)
     maxsz = sizes[0]
     elem = [[] for _ in range(u)]
     for m in ms:
@@ -168,7 +185,8 @@ def solve_instance(u, masks):
             b = mm & -mm
             elem[b.bit_length() - 1].append(m)
             mm ^= b
-    elem = [tuple(sorted(x, key=lambda m: -m.bit_count())) for x in elem]
+    elem = [tuple(sorted(x, key=int.bit_count, reverse=True))
+            for x in elem]
     neigh = []
     for e in range(u):
         acc = 0
@@ -198,22 +216,27 @@ def solve_instance(u, masks):
 
     memo = {}
 
-    def can(unc, k):
+    # The search closures bind elem/neigh/maxsz/memo as default
+    # arguments: they are final by now, memo is the same dict
+    # object throughout, and default-argument lookup is faster
+    # than closure-cell plus attribute lookup on every node.
+    def can(unc, k, _elem=elem, _neigh=neigh, _maxsz=maxsz,
+            _memo=memo, _memo_get=memo.get):
         if unc == 0:
             return True
         if k <= 0:
             return False
-        slack = k * maxsz - unc.bit_count()
-        if slack < 0:
+        pc = unc.bit_count()
+        if k * _maxsz < pc:
             return False
-        if k <= memo.get(unc, -1):
+        if k <= _memo_get(unc, -1):
             return False
         e = (unc & -unc).bit_length() - 1
         if k == 1:
-            for m in elem[e]:
+            for m in _elem[e]:
                 if m & unc == unc:
                     return True
-            memo[unc] = k
+            _memo[unc] = k
             return False
         c = 0
         x = unc
@@ -221,18 +244,23 @@ def solve_instance(u, masks):
             b = x & -x
             c += 1
             if c > k:
-                memo[unc] = k
+                _memo[unc] = k
                 return False
-            x &= ~neigh[b.bit_length() - 1]
-        need = maxsz - slack
-        for m in elem[e]:
+            x &= ~_neigh[b.bit_length() - 1]
+        # Each pick must add at least this many new elements, or
+        # the remaining k - 1 picks cannot reach pc even at the
+        # maximum subset size: need = maxsz - slack, with
+        # slack = k * maxsz - pc, i.e. pc - (k - 1) * maxsz.
+        need = pc - (k - 1) * _maxsz
+        for m in _elem[e]:
             g = m & unc
             if g.bit_count() >= need and can(unc & ~g, k - 1):
                 return True
-        memo[unc] = k
+        _memo[unc] = k
         return False
 
-    def can_eligible(unc, k, elig):
+    def can_eligible(unc, k, elig, _neigh=neigh, _maxsz=maxsz,
+                     _memo=memo, _memo_get=memo.get):
         # Like can(), but elig holds only subsets that could still be
         # chosen; used when the capacity slack is tiny.  A branch is
         # dropped when some uncovered element lies in no remaining
@@ -241,10 +269,9 @@ def solve_instance(u, masks):
             return True
         if k <= 0:
             return False
-        slack = k * maxsz - unc.bit_count()
-        if slack < 0:
+        if k * _maxsz < unc.bit_count():
             return False
-        if k <= memo.get(unc, -1):
+        if k <= _memo_get(unc, -1):
             return False
         e = (unc & -unc).bit_length() - 1
         bit = 1 << e
@@ -252,7 +279,7 @@ def solve_instance(u, masks):
             for m in elig:
                 if m & bit and m & unc == unc:
                     return True
-            memo[unc] = k
+            _memo[unc] = k
             return False
         c = 0
         x = unc
@@ -260,19 +287,21 @@ def solve_instance(u, masks):
             b = x & -x
             c += 1
             if c > k:
-                memo[unc] = k
+                _memo[unc] = k
                 return False
-            x &= ~neigh[b.bit_length() - 1]
+            x &= ~_neigh[b.bit_length() - 1]
         for m in elig:
             if not m & bit:
                 continue
             new_unc = unc & ~m
             if new_unc == 0:
                 return True
-            slack_child = (k - 1) * maxsz - new_unc.bit_count()
-            if slack_child < 0:
+            child_pc = new_unc.bit_count()
+            if (k - 1) * _maxsz < child_pc:
                 continue
-            need = maxsz - slack_child
+            # Same slack algebra as can(): the next pick must add
+            # at least child_pc - (k - 2) * maxsz new elements.
+            need = child_pc - (k - 2) * _maxsz
             new_elig = []
             covered = 0
             for other in elig:
@@ -286,7 +315,7 @@ def solve_instance(u, masks):
                 continue
             if can_eligible(new_unc, k - 1, tuple(new_elig)):
                 return True
-        memo[unc] = k
+        _memo[unc] = k
         return False
 
     for k in range(lb, ub):
