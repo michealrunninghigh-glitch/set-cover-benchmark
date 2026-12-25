@@ -12,11 +12,14 @@ Method
 ------
 * Subsets become int bitmasks.  An element lying in exactly one
   subset forces that subset into every cover (essential-set
-  reduction, applied recursively); duplicates, empty subsets and
-  subsets contained in another subset are dropped.
-* Elements are relabelled by increasing degree, so the least
-  significant uncovered bit is always a minimum-degree element to
-  branch on, and branch subsets are tried largest first.
+  reduction, iterated with covered elements masked out and the
+  universe remapped once at the end); duplicates, empty subsets
+  and subsets contained in another subset are dropped.
+* Elements are relabelled by increasing degree, ties broken by
+  weighted degree (total size of the subsets containing the
+  element), so the least significant uncovered bit is always a
+  minimum-degree element to branch on, and branch subsets are
+  tried largest first.
 * Bounds: a greedy cover with redundant picks stripped is the upper
   bound; the lower bound is the larger of a top-sizes capacity bound
   (fewest largest subsets whose sizes reach U) and a greedy packing
@@ -25,21 +28,24 @@ Method
 * Iterative deepening: a depth-first decision search asks whether a
   cover with k subsets exists, for k from the lower bound upwards.
   It branches on a minimum-degree uncovered element over the subsets
-  containing it, prunes with the packing bound and with capacity
-  slack (each chosen subset must add at least largest-slack new
-  elements), and memoises failed uncovered masks.  When the slack
-  is at most 1, an eligible-subset variant additionally
-  forward-checks that every uncovered element still lies in some
-  subset that could be chosen.
+  containing it, prunes with the packing bound and with a prefix
+  capacity bound (pref[k], the most elements any k subsets can
+  cover, bounds both the node and the gain each pick must add),
+  and memoises failed uncovered masks.  When the slack is at most
+  1, an eligible-subset variant additionally forward-checks that
+  every uncovered element still lies in some subset that could be
+  chosen.
 
 Implementation notes: the search closures bind the element table,
-neighbourhoods, maximum subset size and memo dict as default
+neighbourhoods, prefix capacities and memo dict as default
 arguments, so the per-node hot path does no closure or attribute
-lookups; the capacity-slack threshold is computed directly from
-the uncovered count.  Preprocessing sorts with the C-level
-int.bit_count key and caches kept subset sizes during the
-dominance filter instead of recomputing them in the inner loop.
-None of this changes the search tree, only repeated work.
+lookups.  Preprocessing sorts with the C-level int.bit_count key,
+caches kept subset sizes during the dominance filter and reuses
+them for the relabelling weights, the size table and the prefix
+capacities; element lists are built largest-first directly from
+the size-ordered subsets, with neighbourhoods accumulated in the
+same pass, and redundant greedy picks are stripped by coverage
+counts instead of recomputed unions.
 """
 
 import os
@@ -63,18 +69,37 @@ def _greedy_ub(ms, full, maxsz):
                     break
         unc &= ~best
         picks.append(best)
-    changed = True
-    while changed and len(picks) > 1:
-        changed = False
-        for i in range(len(picks)):
-            rest = 0
-            for j, p in enumerate(picks):
-                if j != i:
-                    rest |= p
-            if rest == full:
-                del picks[i]
-                changed = True
+    # Strip redundant picks: a pick is redundant when every
+    # element it covers is covered by another pick too.
+    # Coverage counts make each test linear in the pick size
+    # instead of recomputing the union of the other picks.
+    counts = {}
+    for p in picks:
+        mm = p
+        while mm:
+            b = mm & -mm
+            counts[b] = counts.get(b, 0) + 1
+            mm ^= b
+    i = 0
+    while i < len(picks):
+        p = picks[i]
+        mm = p
+        redundant = True
+        while mm:
+            b = mm & -mm
+            if counts[b] < 2:
+                redundant = False
                 break
+            mm ^= b
+        if redundant and len(picks) > 1:
+            mm = p
+            while mm:
+                b = mm & -mm
+                counts[b] -= 1
+                mm ^= b
+            del picks[i]
+        else:
+            i += 1
     return len(picks)
 
 
@@ -89,37 +114,48 @@ def solve_instance(u, masks):
         return -1
 
     # Essential subsets: dedupe first so copies cannot hide an
-    # element that lies in exactly one distinct subset.
+    # element that lies in exactly one distinct subset.  Then
+    # repeatedly force subsets that alone cover some element,
+    # masking out covered elements instead of remapping the
+    # universe after every forced pick; remap once at the end.
     masks = [m for m in dict.fromkeys(masks) if m]
-    deg = [0] * u
-    sole = [-1] * u
-    for i, m in enumerate(masks):
-        mm = m
+    covered = 0
+    forced = 0
+    while covered != full:
+        deg = [0] * u
+        sole = [-1] * u
+        for i, m in enumerate(masks):
+            mm = m & ~covered
+            while mm:
+                b = mm & -mm
+                e = b.bit_length() - 1
+                deg[e] += 1
+                sole[e] = i
+                mm ^= b
+        pick = -1
+        mm = full & ~covered
         while mm:
             b = mm & -mm
             e = b.bit_length() - 1
-            deg[e] += 1
-            sole[e] = i
+            if deg[e] == 1:
+                pick = sole[e]
+                break
             mm ^= b
-    pick = -1
-    for e in range(u):
-        if deg[e] == 1:
-            pick = sole[e]
+        if pick < 0:
             break
-    if pick >= 0:
-        covered = masks[pick]
+        covered |= masks[pick]
+        forced += 1
+    if covered == full:
+        return forced
+    if forced:
         remap = [-1] * u
         new_u = 0
         for e in range(u):
             if not (covered >> e) & 1:
                 remap[e] = new_u
                 new_u += 1
-        if new_u == 0:
-            return 1
         rest = []
-        for i, m in enumerate(masks):
-            if i == pick:
-                continue
+        for m in masks:
             nm = 0
             mm = m & ~covered
             while mm:
@@ -128,7 +164,7 @@ def solve_instance(u, masks):
                 mm ^= b
             if nm:
                 rest.append(nm)
-        return 1 + solve_instance(new_u, rest)
+        return forced + solve_instance(new_u, rest)
 
     # Drop subsets contained in a larger one (largest first).
     # int.bit_count as the sort key keeps the key calls in C, and
@@ -153,15 +189,23 @@ def solve_instance(u, masks):
             ms.append(m)
             kept_sizes.append(size)
 
-    # Relabel elements by increasing degree.
+    # Relabel elements by increasing degree, breaking ties by
+    # weighted degree (total size of the subsets containing the
+    # element): among equally rare elements, branching first on
+    # one whose subsets are smaller prunes sooner.  Degree and
+    # weighted degree accumulate in a single pass, reusing the
+    # subset sizes cached by the dominance filter.
     deg = [0] * u
-    for m in ms:
+    wdeg = [0] * u
+    for m, sz in zip(ms, kept_sizes):
         mm = m
         while mm:
             b = mm & -mm
-            deg[b.bit_length() - 1] += 1
+            e = b.bit_length() - 1
+            deg[e] += 1
+            wdeg[e] += sz
             mm ^= b
-    order = sorted(range(u), key=deg.__getitem__)
+    order = sorted(range(u), key=lambda e: (deg[e], wdeg[e]))
     pos = [0] * u
     for new, old in enumerate(order):
         pos[old] = new
@@ -176,23 +220,30 @@ def solve_instance(u, masks):
         relabelled.append(nm)
     ms = relabelled
 
-    sizes = sorted(map(int.bit_count, ms), reverse=True)
+    # kept_sizes is already the subset sizes in non-increasing
+    # order; pref[k] is the most elements any k subsets can
+    # cover, a sharper capacity bound than k * maxsz when
+    # subset sizes vary.
+    sizes = kept_sizes
     maxsz = sizes[0]
+    pref = [0]
+    for sz in sizes:
+        pref.append(pref[-1] + sz)
+    pref = tuple(pref)
+    # ms is in non-increasing size order (dominance filter),
+    # so each elem list is built largest-first with no sort,
+    # and neighbourhoods accumulate in the same pass.
     elem = [[] for _ in range(u)]
+    neigh = [0] * u
     for m in ms:
         mm = m
         while mm:
             b = mm & -mm
-            elem[b.bit_length() - 1].append(m)
+            e = b.bit_length() - 1
+            elem[e].append(m)
+            neigh[e] |= m
             mm ^= b
-    elem = [tuple(sorted(x, key=int.bit_count, reverse=True))
-            for x in elem]
-    neigh = []
-    for e in range(u):
-        acc = 0
-        for m in elem[e]:
-            acc |= m
-        neigh.append(acc)
+    elem = [tuple(x) for x in elem]
     neigh = tuple(neigh)
 
     ub = _greedy_ub(ms, full, maxsz)
@@ -221,13 +272,13 @@ def solve_instance(u, masks):
     # object throughout, and default-argument lookup is faster
     # than closure-cell plus attribute lookup on every node.
     def can(unc, k, _elem=elem, _neigh=neigh, _maxsz=maxsz,
-            _memo=memo, _memo_get=memo.get):
+            _pref=pref, _memo=memo, _memo_get=memo.get):
         if unc == 0:
             return True
         if k <= 0:
             return False
         pc = unc.bit_count()
-        if k * _maxsz < pc:
+        if _pref[k] < pc:
             return False
         if k <= _memo_get(unc, -1):
             return False
@@ -248,10 +299,9 @@ def solve_instance(u, masks):
                 return False
             x &= ~_neigh[b.bit_length() - 1]
         # Each pick must add at least this many new elements, or
-        # the remaining k - 1 picks cannot reach pc even at the
-        # maximum subset size: need = maxsz - slack, with
-        # slack = k * maxsz - pc, i.e. pc - (k - 1) * maxsz.
-        need = pc - (k - 1) * _maxsz
+        # the remaining k - 1 picks cannot reach pc even taking
+        # the k - 1 largest subsets: need = pc - pref[k - 1].
+        need = pc - _pref[k - 1]
         for m in _elem[e]:
             g = m & unc
             if g.bit_count() >= need and can(unc & ~g, k - 1):
@@ -260,7 +310,7 @@ def solve_instance(u, masks):
         return False
 
     def can_eligible(unc, k, elig, _neigh=neigh, _maxsz=maxsz,
-                     _memo=memo, _memo_get=memo.get):
+                     _pref=pref, _memo=memo, _memo_get=memo.get):
         # Like can(), but elig holds only subsets that could still be
         # chosen; used when the capacity slack is tiny.  A branch is
         # dropped when some uncovered element lies in no remaining
@@ -297,11 +347,11 @@ def solve_instance(u, masks):
             if new_unc == 0:
                 return True
             child_pc = new_unc.bit_count()
-            if (k - 1) * _maxsz < child_pc:
+            if _pref[k - 1] < child_pc:
                 continue
-            # Same slack algebra as can(): the next pick must add
-            # at least child_pc - (k - 2) * maxsz new elements.
-            need = child_pc - (k - 2) * _maxsz
+            # Same capacity algebra as can(): the next pick must
+            # add at least child_pc - pref[k - 2] new elements.
+            need = child_pc - _pref[k - 2]
             new_elig = []
             covered = 0
             for other in elig:
